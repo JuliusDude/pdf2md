@@ -2,6 +2,14 @@
 
 A Windows desktop app that converts any number of PDF files into clean, UTF-8 Markdown. It ships as a normal `.exe` or installer, so the people you share it with don't need Python.
 
+## Install on Windows
+
+1. Open the [latest GitHub release](https://github.com/JuliusDude/pdf2md/releases/latest) and download `PDF2MD-Setup-1.0.0.exe` under **Assets**.
+2. Open the downloaded file and follow the setup prompts.
+3. Open **PDF to Markdown** from the Start menu.
+
+The installer is unsigned. Windows SmartScreen may warn about or block the download or installer, depending on your settings. Even a newly signed installer can trigger SmartScreen until it builds reputation. [Microsoft SmartScreen guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+
 **Stack**
 
 | Layer | Choice | Why |
@@ -41,7 +49,9 @@ If PowerShell blocks the script, run this first: `Set-ExecutionPolicy -Scope Pro
 - **Portable single file:** send `dist\PDF2MD.exe`. It starts a few seconds slower because it unpacks itself each launch.
 - **Folder build:** zip and send the whole `dist\PDF2MD\` folder.
 
-The exe isn't code-signed, so Windows SmartScreen may show "Windows protected your PC" the first time. Click **More info → Run anyway**. Signing it with a code-signing certificate removes this warning.
+## License and source
+
+PDF2MD is licensed under the [GNU Affero General Public License, version 3](LICENSE). Each [release](https://github.com/JuliusDude/pdf2md/releases) provides the matching application source. See [Third-party notices and source](THIRD_PARTY_NOTICES.md) for the bundled components and their source downloads.
 
 ## Running from source (development)
 

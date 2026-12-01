@@ -1,0 +1,19 @@
+# Third-party notices and source
+
+PDF2MD is distributed under [AGPLv3](LICENSE). The matching PDF2MD source, including its build and installer scripts, is available from the [v1.0.0 release](https://github.com/JuliusDude/pdf2md/releases/tag/v1.0.0). The Windows installer includes the following components.
+
+| Component | License and corresponding source |
+| --- | --- |
+| PyMuPDF 2.2 | AGPLv3, using the open-source build. [PyMuPDF 2.2 source distribution](https://files.pythonhosted.org/packages/a9/c5/25a5e7d63224bece0196207ab3e8f300abcd079051a79447be370d387e02/pymupdf-2.2.tar.gz) |
+| MuPDF 1.28.6 | AGPLv3. [MuPDF 1.28.6 source and bundled dependencies](https://mupdf.com/downloads/archive/mupdf-1.28.6-source.tar.gz) |
+| PySide6 Essentials and Shiboken6 6.12.1 | Open-source Qt for Python. [License terms](https://doc.qt.io/qtforpython-6/licenses.html) and [PySide and Shiboken 6.12.1 source](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.12.1-src/pyside-setup-everywhere-src-6.12.1.tar.xz) |
+| Qt 6.12.1 | Open-source Qt libraries and plugins. [Licenses](https://doc.qt.io/qt-6/licensing.html) and [Qt 6.12.1 source](https://download.qt.io/official_releases/qt/6.12/6.12.1/single/qt-everywhere-src-6.12.1.tar.xz) |
+| CPython 3.13.7 (64-bit) | [Python license](licenses/Python-3.13.7-LICENSE.txt) and [CPython 3.13.7 source](https://www.python.org/ftp/python/3.13.7/Python-3.13.7.tar.xz) |
+| OpenSSL 3.0.16 | [Apache License 2.0](licenses/OpenSSL-3.0.16-LICENSE.txt) and [OpenSSL 3.0.16 source](https://github.com/openssl/openssl/releases/tag/openssl-3.0.16) |
+| English Tesseract model from `tessdata_fast` | [Apache License 2.0](licenses/tessdata-fast-LICENSE.txt) and [model repository at the bundled revision](https://github.com/tesseract-ocr/tessdata_fast/tree/923915d4ced2a7235221788285785a29c4a42d4a) |
+| PyInstaller 6.22.3 | [GPL with the PyInstaller bootloader exception](https://pyinstaller.org/en/stable/license.html). [PyInstaller 6.22.3 source](https://pypi.org/project/pyinstaller/6.22.3/#files) |
+| Inno Setup 6.7.3 | [Inno Setup license](https://jrsoftware.org/files/is/license.txt) and [Inno Setup 6.7.3 source](https://github.com/jrsoftware/issrc/tree/is-6_7_3) |
+
+The Qt and Qt for Python components that offer LGPLv3 are distributed under that license. The [LGPLv3](licenses/LGPL-3.0-only.txt) and [GPLv3](licenses/GPL-3.0-only.txt) texts are included. Compatible modified Qt binaries can replace the shared libraries and plugins under `_internal\PySide6` in the installed app.
+
+To rebuild this release on Windows, use Python 3.13.7 (64-bit) and the dependency versions above with `build.ps1 -Installer`. The build used `pyinstaller-hooks-contrib` 2026.10 and the English OCR model linked above. The model's SHA-256 is `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`.

@@ -7,11 +7,12 @@ import time
 from concurrent.futures import CancelledError, ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence,
-                           QPainter, QPixmap)
+                           QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
-                               QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
+                               QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+                               QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
@@ -73,21 +74,38 @@ def available_ocr_languages() -> list[str]:
 
 
 def render_icon(size: int = 256) -> QPixmap:
-    """App icon drawn in code (also used by tools/make_icon.py for the .exe)."""
+    """Draw a folded PDF page with the Markdown mark."""
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
+    p.scale(size / 256, size / 256)
     p.setPen(Qt.NoPen)
-    p.setBrush(QColor("#2f6fed"))
-    m = size * 0.06
-    p.drawRoundedRect(QRectF(m, m, size - 2 * m, size - 2 * m), size * 0.18, size * 0.18)
-    p.setPen(QColor("white"))
-    f = QFont("Segoe UI")
-    f.setBold(True)
-    f.setPixelSize(int(size * 0.36))
-    p.setFont(f)
-    p.drawText(pm.rect(), Qt.AlignCenter, "MD")
+
+    page = QPainterPath(QPointF(55, 18))
+    page.lineTo(160, 18)
+    page.lineTo(218, 76)
+    page.lineTo(218, 219)
+    page.quadTo(218, 238, 199, 238)
+    page.lineTo(55, 238)
+    page.quadTo(36, 238, 36, 219)
+    page.lineTo(36, 37)
+    page.quadTo(36, 18, 55, 18)
+    page.closeSubpath()
+    p.fillPath(page, QColor("#b91f40"))
+
+    p.setBrush(QColor("#fca5af"))
+    p.drawPolygon(QPolygonF([QPointF(160, 18), QPointF(160, 76), QPointF(218, 76)]))
+
+    p.setBrush(QColor("#172554"))
+    p.drawRoundedRect(QRectF(20, 103, 216, 101), 21, 21)
+    p.setPen(QPen(QColor("#ffffff"), 12, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.drawPolyline(QPolygonF([
+        QPointF(50, 176), QPointF(50, 131), QPointF(76, 156),
+        QPointF(102, 131), QPointF(102, 176),
+    ]))
+    p.drawLine(QPointF(172, 130), QPointF(172, 177))
+    p.drawPolyline(QPolygonF([QPointF(149, 155), QPointF(172, 177), QPointF(195, 155)]))
     p.end()
     return pm
 
@@ -626,14 +644,56 @@ class MainWindow(QMainWindow):
         self.hint.setVisible(not has_files)
 
     def about(self) -> None:
-        tess = os.environ.get("TESSDATA_PREFIX") or "not available"
-        QMessageBox.about(
-            self, f"About {APP_NAME}",
-            f"<b>{APP_NAME}</b> {__version__}<br><br>"
-            "Converts PDF files into clean UTF-8 Markdown.<br>"
-            "Engine: PyMuPDF (MuPDF). UI: Qt.<br><br>"
-            f"OCR language data: {tess}",
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"About {APP_NAME}")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 24, 24, 20)
+        layout.setSpacing(14)
+
+        icon = QLabel()
+        icon.setPixmap(render_icon(72))
+        title = QLabel(APP_NAME)
+        title_font = title.font()
+        title_font.setPointSize(20)
+        title_font.setBold(True)
+        title.setFont(title_font)
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        heading.addWidget(title)
+        heading.addWidget(QLabel(f"Version {__version__}"))
+        header = QHBoxLayout()
+        header.setSpacing(14)
+        header.addWidget(icon)
+        header.addLayout(heading)
+        header.addStretch()
+        layout.addLayout(header)
+
+        description = QLabel(
+            "Turn PDFs and scans into editable Markdown on your computer. "
+            "Drop in a batch of files, then preview the output and check the conversion report."
         )
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        languages = ", ".join(available_ocr_languages()) or "None installed"
+        details = QFormLayout()
+        details.addRow("OCR languages", QLabel(languages))
+        details.addRow("Built with", QLabel("PyMuPDF and Qt for Python"))
+        layout.addLayout(details)
+
+        links = QLabel(
+            '<a href="https://github.com/JuliusDude/pdf2md">Source and support</a>'
+            ' &nbsp;·&nbsp; <a href="https://github.com/JuliusDude/pdf2md/blob/main/LICENSE">AGPLv3 license</a>'
+        )
+        links.setOpenExternalLinks(True)
+        links.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        layout.addWidget(links)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.setMinimumWidth(420)
+        dialog.exec()
 
     def closeEvent(self, e) -> None:
         if self.is_running():
