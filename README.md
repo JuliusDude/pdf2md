@@ -1,0 +1,89 @@
+# PDF to Markdown (PDF2MD)
+
+A Windows desktop app that converts any number of PDF files into clean, UTF-8 Markdown. It ships as a normal `.exe` or installer, so the people you share it with don't need Python.
+
+**Stack**
+
+| Layer | Choice | Why |
+|---|---|---|
+| Engine | PyMuPDF (MuPDF, C) | Fastest accurate PDF text extraction. Built-in table detection and built-in Tesseract OCR. |
+| UI | Qt 6 via PySide6 | Real native Windows widgets, drag-and-drop and a built-in Markdown preview. |
+| Parallelism | Process pool | One PDF per CPU core, and the window never freezes. |
+| Packaging | PyInstaller, plus an optional Inno Setup installer | One `.exe`, or a standard `Setup.exe` with Start-menu and desktop shortcuts and an uninstaller. |
+
+## Using the app
+
+1. Drag PDF files or whole folders onto the window, or use **Add files…** / **Add folder…**.
+2. Choose where the output goes: next to each PDF, or into a folder you pick.
+3. Click **Convert**.
+4. Click a file to see the rendered **Preview**, the raw **Markdown** and a **Report** (fidelity %, OCR pages, warnings). Double-click a row to open the `.md` in your default editor.
+
+Your settings and window layout are remembered between sessions. You can also drop PDFs straight onto the `.exe` icon. The installer can add the app to the Explorer **Send To** menu.
+
+## Building the .exe (on a Windows PC with Python 3.10+)
+
+```powershell
+cd pdf2md
+.\build.ps1                     # -> dist\PDF2MD\PDF2MD.exe      (folder build, starts fastest)
+.\build.ps1 -OneFile            # -> dist\PDF2MD.exe             (single portable file)
+.\build.ps1 -Installer          # -> dist\PDF2MD-Setup-1.0.0.exe (needs Inno Setup 6.3+)
+.\build.ps1 -OcrLangs eng,hin   # bundle English + Hindi OCR (default: eng only)
+.\build.ps1 -OcrLangs none      # no OCR data, smallest build
+```
+
+The script creates its own `.venv`, installs the dependencies, downloads the OCR language data, generates the icon and runs PyInstaller.
+
+If PowerShell blocks the script, run this first: `Set-ExecutionPolicy -Scope Process Bypass`.
+
+**What to share:**
+
+- **Installer (recommended):** send `dist\PDF2MD-Setup-1.0.0.exe`.
+- **Portable single file:** send `dist\PDF2MD.exe`. It starts a few seconds slower because it unpacks itself each launch.
+- **Folder build:** zip and send the whole `dist\PDF2MD\` folder.
+
+The exe isn't code-signed, so Windows SmartScreen may show "Windows protected your PC" the first time. Click **More info → Run anyway**. Signing it with a code-signing certificate removes this warning.
+
+## Running from source (development)
+
+```powershell
+pip install -r requirements.txt
+python app.py                   # desktop app
+python -m pdf2md a.pdf -o out   # command-line version of the same engine
+```
+
+## How text issues are avoided
+
+| Problem | Handling |
+|---|---|
+| Ligatures (`ﬁ`, `ﬂ`, `ﬃ`) | Expanded to plain letters. |
+| Non-breaking, thin or ideographic spaces; zero-width characters | Turned into normal spaces or removed. ZWJ/ZWNJ are kept because Indic and Arabic scripts need them. |
+| Mis-decoded bytes (`\x92` and similar) and control characters | Re-decoded as Windows-1252, or dropped. |
+| Wingdings/Symbol private-use bullets | Mapped to real bullets, then turned into Markdown lists. |
+| Words split by line-end hyphens | Re-joined using the document's own vocabulary, so `infor-mation` → `information` while `non-prosecution` stays hyphenated. |
+| Hard-wrapped lines | Rebuilt into paragraphs from indentation, vertical gaps and a "would the next word have fitted?" test. |
+| Paragraphs split by page breaks | Stitched back together. |
+| Fake-bold (text drawn twice); missing spaces between text runs | De-duplicated; spaces restored. |
+| Two-column layouts | Detected and read column by column. |
+| Running headers, footers and page numbers | Removed. The first occurrence of a repeated header is kept. |
+| Markdown special characters in the text (`* _ # [ ] < > \| $ ~` and a leading `1.`) | Escaped, so the rendered page shows the PDF's text exactly. Numbered paragraphs keep their own numbers. |
+| Scanned pages, or fonts with no Unicode map (`�`) | OCR'd automatically. PyMuPDF includes the Tesseract engine and the build bundles the language data, so nothing else needs installing. |
+| Output encoding | Always UTF-8 with `\n` line endings. |
+| **Self-check** | Every letter and digit kept from the source is checked against the output and shown as *fidelity %*. You get a warning below 99.5%. |
+
+## Limitations
+
+- Some PDFs use legacy non-Unicode Hindi fonts, such as Kruti Dev. They extract as Latin-looking gibberish that can't be detected automatically. Pick **OCR: Force** with language `hin`, which needs a build made with `-OcrLangs eng,hin`.
+- Only ruled tables (with drawn lines) become Markdown tables. Borderless tables come out as text lines.
+
+## Project layout
+
+```
+app.py              entry point (used by PyInstaller)
+pdf2md/gui.py       desktop UI (PySide6)
+pdf2md/converter.py conversion engine
+pdf2md/text.py      Unicode clean-up
+pdf2md/cli.py       command-line front end + shared worker
+tools/make_icon.py  renders build/app.ico
+build.ps1           one-command build
+installer.iss       Inno Setup installer definition
+```
