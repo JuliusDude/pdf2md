@@ -5,20 +5,20 @@
 .EXAMPLE
   .\build.ps1                         # folder build:   dist\PDF2MD\PDF2MD.exe
   .\build.ps1 -OneFile                # single file:    dist\PDF2MD.exe
-  .\build.ps1 -Installer              # + setup file:   dist\PDF2MD-Setup-1.0.0.exe (needs Inno Setup 6)
-  .\build.ps1 -OcrLangs eng,hin       # bundle OCR languages (default: eng)
+  .\build.ps1 -Installer              # + setup file:   dist\PDF2MD-Setup-1.1.0.exe (needs Inno Setup 6)
+  .\build.ps1 -OcrLangs eng           # bundle English only (default: eng, hin)
   .\build.ps1 -OcrLangs none          # no OCR data (smaller download)
 #>
 param(
     [switch]$OneFile,
     [switch]$Installer,
-    [string[]]$OcrLangs = @("eng")
+    [string[]]$OcrLangs = @("eng", "hin")
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $AppName = "PDF2MD"
-$Version = "1.0.0"
+$Version = "1.1.0"
 
 # 1. Isolated build environment -------------------------------------------
 if (-not (Test-Path ".venv")) {
@@ -32,15 +32,17 @@ $py = ".\.venv\Scripts\python.exe"
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
 
 # 2. OCR language data (PyMuPDF has Tesseract built in; it only needs these) -
-New-Item -ItemType Directory -Force -Path "tessdata" | Out-Null
+$ocrData = @()
 if ($OcrLangs -notcontains "none") {
+    New-Item -ItemType Directory -Force -Path "tessdata" | Out-Null
     foreach ($lang in $OcrLangs) {
         $target = "tessdata\$lang.traineddata"
         if (-not (Test-Path $target)) {
             Write-Host "Downloading OCR language '$lang'..." -ForegroundColor Cyan
-            $url = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata"
+            $url = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/923915d4ced2a7235221788285785a29c4a42d4a/$lang.traineddata"
             Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing
         }
+        $ocrData += @("--add-data", "$target;tessdata")
     }
 }
 
@@ -58,9 +60,7 @@ $piArgs = @(
     "--exclude-module", "PySide6.QtQml",
     "--exclude-module", "PySide6.QtQuick"
 )
-if ((Get-ChildItem "tessdata\*.traineddata" -ErrorAction SilentlyContinue).Count -gt 0) {
-    $piArgs += @("--add-data", "tessdata;tessdata")
-}
+$piArgs += $ocrData
 if ($OneFile) { $piArgs += "--onefile" }
 $piArgs += "app.py"
 

@@ -21,11 +21,13 @@ import re
 import statistics
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import pymupdf
 
+from .ocr import find_tessdata, missing_ocr_languages
 from .text import alnum_counter, clean, collapse_spaces, garbled_ratio, is_cjk
 
 __all__ = ["Options", "Report", "Result", "PasswordError", "convert", "convert_to_dict"]
@@ -33,7 +35,7 @@ __all__ = ["Options", "Report", "Result", "PasswordError", "convert", "convert_t
 TEXT_FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
 GLYPH_BULLETS = frozenset("•●○◦▪▫■□‣⁃∙·➢➤►▶✓✔❖◆◇")
-TERMINAL = tuple(".!?:;\"”’)]}")
+TERMINAL = tuple(".!?:;\"”’)]}।॥")
 HYPHENS = ("-", "‐")
 HYPHEN_PREFIXES = frozenset(
     "non pre post re co anti self ex sub inter intra multi semi quasi well cross "
@@ -54,9 +56,6 @@ _ORDERED = re.compile(r"^(\d{1,9})([.)])(?=\s|$)")
 _IMAGE_MD = re.compile(r"!\[\]\(<[^>]*>\)")
 _MARKER = re.compile(r"<!-- page \d+ -->")
 _WEB_IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}
-
-_OCR_ERROR: str | None = None   # set once per process if Tesseract is unusable
-
 
 # --------------------------------------------------------------------------- #
 # Public data types
@@ -193,9 +192,12 @@ class Element:
 # --------------------------------------------------------------------------- #
 # Entry points
 # --------------------------------------------------------------------------- #
-def convert(source: str | Path | bytes, options: Options | None = None, name: str | None = None) -> Result:
-    """Convert a PDF (path or raw bytes) to Markdown."""
+def convert(source: str | Path | bytes, options: Options | None = None, name: str | None = None,
+            *, checkpoint: Callable[[], None] | None = None) -> Result:
+    """Convert a PDF, calling the optional checkpoint between units of work."""
     opts = options or Options()
+    if checkpoint:
+        checkpoint()
     if isinstance(source, (bytes, bytearray, memoryview)):
         doc = pymupdf.open(stream=bytes(source), filetype="pdf")
         stem = name or "document"
@@ -206,7 +208,7 @@ def convert(source: str | Path | bytes, options: Options | None = None, name: st
     try:
         if doc.needs_pass and not doc.authenticate(opts.password or ""):
             raise PasswordError("PDF is password protected (use --password)")
-        return _Converter(doc, opts, stem).run()
+        return _Converter(doc, opts, stem, checkpoint).run()
     finally:
         doc.close()
 
@@ -224,10 +226,14 @@ def convert_to_dict(data: bytes, options: Options, name: str) -> dict:
 # Converter
 # --------------------------------------------------------------------------- #
 class _Converter:
-    def __init__(self, doc: pymupdf.Document, opts: Options, stem: str):
+    def __init__(self, doc: pymupdf.Document, opts: Options, stem: str,
+                 checkpoint: Callable[[], None] | None):
         self.doc = doc
         self.opts = opts
         self.stem = stem
+        self.checkpoint = checkpoint or (lambda: None)
+        self.ocr_error: str | None = None
+        self.tessdata: str | None = None
         self.report = Report(pages=len(doc))
         self.assets: dict[str, bytes] = {}
         self.img_no = 0
@@ -255,8 +261,10 @@ class _Converter:
         if rep.scanned_pages:
             rep.warnings.append(
                 f"Pages {_ranges(rep.scanned_pages)} look scanned/unreadable but OCR was unavailable"
-                + (f" ({_OCR_ERROR})" if _OCR_ERROR else " (OCR disabled)") + "."
+                + (f" ({self.ocr_error})" if self.ocr_error else " (OCR disabled)") + "."
             )
+        if self.opts.ocr == "force" and self.ocr_error and len(rep.ocr_pages) + len(rep.scanned_pages) < rep.pages:
+            rep.warnings.append(f"Forced OCR was unavailable on some pages ({self.ocr_error}).")
         if rep.garbled_pages:
             rep.warnings.append(
                 f"Pages {_ranges(rep.garbled_pages)} contain glyphs the PDF does not map to text; "
@@ -269,19 +277,25 @@ class _Converter:
         return TEXT_FLAGS | (pymupdf.TEXT_PRESERVE_IMAGES if self.opts.images else 0)
 
     def _ocr(self, page: pymupdf.Page):
-        global _OCR_ERROR
-        if _OCR_ERROR is not None:
+        self.checkpoint()
+        if self.ocr_error is not None:
             return None
         try:
+            if self.tessdata is None:
+                self.tessdata = find_tessdata() or pymupdf.get_tessdata()
+                missing = missing_ocr_languages(self.tessdata, self.opts.ocr_language)
+                if missing:
+                    raise RuntimeError(f"Missing OCR language data: {', '.join(missing)}")
             return page.get_textpage_ocr(
                 flags=self._flags(), language=self.opts.ocr_language,
-                dpi=self.opts.ocr_dpi, full=True,
+                dpi=self.opts.ocr_dpi, full=True, tessdata=self.tessdata,
             )
         except Exception as exc:  # Tesseract missing / language not installed
-            _OCR_ERROR = f"{type(exc).__name__}: {exc}".strip()
+            self.ocr_error = f"{type(exc).__name__}: {exc}".strip()
             return None
 
     def _extract(self, page: pymupdf.Page) -> Page:
+        self.checkpoint()
         pno = page.number + 1
         if page.rotation:
             try:
@@ -303,11 +317,17 @@ class _Converter:
                     s["text"] for b in raw["blocks"] if b["type"] == 0
                     for l in b["lines"] for s in l["spans"]
                 ))
-                needs = garbled_ratio(plain) > 0.05 or (
+                bad_ratio = garbled_ratio(plain)
+                # A single unmapped conjunct can make a Hindi word unreadable.
+                hindi_with_bad_glyphs = (
+                    bad_ratio > 0 and "hin" in self.opts.ocr_language.split("+")
+                    and any("\u0900" <= ch <= "\u097f" for ch in plain)
+                )
+                needs = bad_ratio > 0.05 or hindi_with_bad_glyphs or (
                     len(plain.strip()) < 20 and _image_coverage(page) > 0.3
                 )
                 if needs:
-                    tp = self._ocr(page)
+                    tp = self._ocr(page) if self.opts.ocr == "auto" else None
                     if tp is not None:
                         raw = page.get_text("dict", textpage=tp)
                         self.report.ocr_pages.append(pno)
@@ -316,6 +336,7 @@ class _Converter:
             elif _image_coverage(page) > 0.3 and not any(b["type"] == 0 for b in raw["blocks"]):
                 self.report.scanned_pages.append(pno)
 
+        self.checkpoint()
         tables = self._find_tables(page) if self.opts.tables else []
         boxes = [t[0] for t in tables]
         items: list[Item] = []
@@ -475,6 +496,7 @@ class _Converter:
         sizes: Counter = Counter()
         total = bold = italic = mono = 0
         for p in pages:
+            self.checkpoint()
             for it in p.items:
                 for ln in it.lines:
                     sizes[ln.size] += len(ln.text.strip())
@@ -512,11 +534,13 @@ class _Converter:
 
         counts: Counter = Counter()
         for p in pages:
+            self.checkpoint()
             counts.update({key(ln.text) for it in p.items for ln in it.lines if in_margin(ln, p)} - {""})
         repeated = {k for k, c in counts.items() if n >= 3 and c >= max(3, 0.5 * n)}
 
         kept_once: set[str] = set()
         for p in pages:
+            self.checkpoint()
             new_items = []
             for it in p.items:
                 if it.kind != "text":
@@ -542,6 +566,7 @@ class _Converter:
 
     # ---------------------------------------------------------------- order
     def _order(self, page: Page) -> list[list[Item]]:
+        self.checkpoint()
         items = page.items
         if not items:
             return []
@@ -610,6 +635,7 @@ class _Converter:
     def _build_vocab(self, ordered: list[list[list[Item]]]) -> None:
         prev_hyph = False
         for regions in ordered:
+            self.checkpoint()
             for region in regions:
                 for it in region:
                     for ln in it.lines:
@@ -640,6 +666,7 @@ class _Converter:
 
     # ----------------------------------------------------------- paragraphs
     def _page_elements(self, regions: list[list[Item]]) -> list[Element]:
+        self.checkpoint()
         out: list[Element] = []
         for region in regions:
             out.extend(self._region_elements(region))
@@ -767,6 +794,7 @@ class _Converter:
     def _stitch(self, per_page: list[list[Element]]) -> list[Element]:
         out: list[Element] = []
         for pno, elems in enumerate(per_page, start=1):
+            self.checkpoint()
             if self.opts.page_markers:
                 out.append(Element("marker", marker=f"<!-- page {pno} -->"))
             elif out and elems and _continues(out[-1], elems[0]):
@@ -782,6 +810,7 @@ class _Converter:
         parts: list[str] = []
         prev_kind, prev_level = None, -1
         for el in elements:
+            self.checkpoint()
             sep = "\n\n"
             if el.kind == "list":
                 level = min(el.level, prev_level + 1) if prev_kind == "list" else 0
@@ -845,6 +874,7 @@ class _Converter:
     def _fidelity(self, pages: list[Page], markdown: str) -> float:
         expected: Counter = Counter()
         for p in pages:
+            self.checkpoint()
             for it in p.items:
                 for ln in it.lines:
                     expected.update(alnum_counter(ln.text))

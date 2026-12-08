@@ -9,7 +9,15 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
+from .control import ConversionCancelled, ConversionControl
 from .converter import Options, convert
+
+_worker_control: ConversionControl | None = None
+
+
+def _init_worker(control: ConversionControl) -> None:
+    global _worker_control
+    _worker_control = control
 
 
 def _collect(inputs: list[str], recursive: bool) -> list[Path]:
@@ -45,11 +53,16 @@ def _plan(files: list[Path], out_dir: str | None) -> list[tuple[Path, Path, str]
     return plans
 
 
-def _work(job: tuple[Path, Path, str, Options]) -> dict:
+def _work(job: tuple[Path, Path, str, Options], control: ConversionControl | None = None) -> dict:
     src, folder, stem, opts = job
     t0 = time.perf_counter()
+    control = control or _worker_control
+    checkpoint = control.checkpoint if control else None
     try:
-        res = convert(src, opts, name=stem)
+        res = convert(src, opts, name=stem, checkpoint=checkpoint)
+        if checkpoint:
+            checkpoint()
+        # Once publishing starts, finish the Markdown and its assets together.
         folder.mkdir(parents=True, exist_ok=True)
         out = folder / f"{stem}.md"
         out.write_text(res.markdown, encoding="utf-8", newline="\n")
@@ -59,6 +72,8 @@ def _work(job: tuple[Path, Path, str, Options]) -> dict:
             target.write_bytes(data)
         return {"src": str(src), "out": str(out), "ok": True,
                 "report": res.report.as_dict(), "secs": time.perf_counter() - t0}
+    except ConversionCancelled:
+        return {"src": str(src), "ok": False, "cancelled": True, "error": "Cancelled"}
     except Exception as exc:  # noqa: BLE001
         return {"src": str(src), "ok": False, "error": f"{type(exc).__name__}: {exc}",
                 "secs": time.perf_counter() - t0}

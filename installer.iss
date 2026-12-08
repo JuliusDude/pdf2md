@@ -2,7 +2,7 @@
 ; Normally run through:  .\build.ps1 -Installer
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppName "PDF to Markdown"
 #define AppExe "PDF2MD.exe"

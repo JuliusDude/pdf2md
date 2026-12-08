@@ -4,7 +4,7 @@ A Windows desktop app that converts any number of PDF files into clean, UTF-8 Ma
 
 ## Install on Windows
 
-1. Open the [latest GitHub release](https://github.com/JuliusDude/pdf2md/releases/latest) and download `PDF2MD-Setup-1.0.0.exe` under **Assets**.
+1. Open the [latest GitHub release](https://github.com/JuliusDude/pdf2md/releases/latest) and download `PDF2MD-Setup-1.1.0.exe` under **Assets**.
 2. Open the downloaded file and follow the setup prompts.
 3. Open **PDF to Markdown** from the Start menu.
 
@@ -23,8 +23,10 @@ The installer is unsigned. Windows SmartScreen may warn about or block the downl
 
 1. Drag PDF files or whole folders onto the window, or use **Add files…** / **Add folder…**.
 2. Choose where the output goes: next to each PDF, or into a folder you pick.
-3. Click **Convert**.
+3. Choose **English**, **Hindi (हिन्दी)** or **English + Hindi** under **Document language**, then click **Convert**. The selection tells OCR what to read on scanned or unreadable pages.
 4. Click a file to see the rendered **Preview**, the raw **Markdown** and a **Report** (fidelity %, OCR pages, warnings). Double-click a row to open the `.md` in your default editor.
+
+Use **Pause** to stop at the next checkpoint and **Resume** to continue in the same batch. **Cancel** stops unfinished conversions, including when paused. An active OCR call can take until the end of its page to stop. Output already saved or being written is kept.
 
 Your settings and window layout are remembered between sessions. You can also drop PDFs straight onto the `.exe` icon. The installer can add the app to the Explorer **Send To** menu.
 
@@ -34,8 +36,8 @@ Your settings and window layout are remembered between sessions. You can also dr
 cd pdf2md
 .\build.ps1                     # -> dist\PDF2MD\PDF2MD.exe      (folder build, starts fastest)
 .\build.ps1 -OneFile            # -> dist\PDF2MD.exe             (single portable file)
-.\build.ps1 -Installer          # -> dist\PDF2MD-Setup-1.0.0.exe (needs Inno Setup 6.3+)
-.\build.ps1 -OcrLangs eng,hin   # bundle English + Hindi OCR (default: eng only)
+.\build.ps1 -Installer          # -> dist\PDF2MD-Setup-1.1.0.exe (needs Inno Setup 6.3+)
+.\build.ps1 -OcrLangs eng       # English OCR only (default: English + Hindi)
 .\build.ps1 -OcrLangs none      # no OCR data, smallest build
 ```
 
@@ -45,7 +47,7 @@ If PowerShell blocks the script, run this first: `Set-ExecutionPolicy -Scope Pro
 
 **What to share:**
 
-- **Installer (recommended):** send `dist\PDF2MD-Setup-1.0.0.exe`.
+- **Installer (recommended)** Send `dist\PDF2MD-Setup-1.1.0.exe`.
 - **Portable single file:** send `dist\PDF2MD.exe`. It starts a few seconds slower because it unpacks itself each launch.
 - **Folder build:** zip and send the whole `dist\PDF2MD\` folder.
 
@@ -59,7 +61,10 @@ PDF2MD is licensed under the [GNU Affero General Public License, version 3](LICE
 pip install -r requirements.txt
 python app.py                   # desktop app
 python -m pdf2md a.pdf -o out   # command-line version of the same engine
+python -m pdf2md hindi.pdf --ocr-lang hin
 ```
+
+When running from source, put `eng.traineddata` and `hin.traineddata` from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/tree/923915d4ced2a7235221788285785a29c4a42d4a) in the project's `tessdata` folder or point `TESSDATA_PREFIX` to your OCR models. Use `--ocr-lang eng+hin` for mixed documents on the command line.
 
 ## How text issues are avoided
 
@@ -82,7 +87,7 @@ python -m pdf2md a.pdf -o out   # command-line version of the same engine
 
 ## Limitations
 
-- Some PDFs use legacy non-Unicode Hindi fonts, such as Kruti Dev. They extract as Latin-looking gibberish that can't be detected automatically. Pick **OCR: Force** with language `hin`, which needs a build made with `-OcrLangs eng,hin`.
+- Some PDFs use legacy non-Unicode Hindi fonts, such as Kruti Dev. Their extracted text can look like Latin characters. Choose **Hindi (हिन्दी)** and **OCR: Force** to read those pages.
 - Only ruled tables (with drawn lines) become Markdown tables. Borderless tables come out as text lines.
 
 ## Project layout

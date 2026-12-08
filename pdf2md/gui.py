@@ -1,10 +1,11 @@
 """Native desktop application (Qt / PySide6)."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 import os
 import sys
 import time
-from concurrent.futures import CancelledError, ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QUrl, Signal
@@ -19,8 +20,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QTextBrowser, QVBoxLayout, QWidget)
 
 from . import __version__
-from .cli import _plan, _work
+from .cli import _init_worker, _plan, _work
+from .control import ConversionControl
 from .converter import Options
+from .ocr import available_ocr_languages, find_tessdata, missing_ocr_languages
 
 APP_NAME = "PDF to Markdown"
 ORG_NAME = "pdf2md"
@@ -29,50 +32,16 @@ COL_FILE, COL_PAGES, COL_STATUS, COL_FIDELITY, COL_OUTPUT = range(5)
 OK_COLOR = QColor("#12805c")
 WARN_COLOR = QColor("#a15c00")
 BAD_COLOR = QColor("#c4312b")
+OCR_LANGUAGE_LABELS = {
+    "eng": "English",
+    "hin": "Hindi (हिन्दी)",
+    "eng+hin": "English + Hindi",
+}
 
 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def resource_dirs() -> list[Path]:
-    """Folders that may hold bundled resources (PyInstaller or source tree)."""
-    dirs = []
-    if getattr(sys, "frozen", False):
-        if hasattr(sys, "_MEIPASS"):
-            dirs.append(Path(sys._MEIPASS))
-        dirs.append(Path(sys.executable).resolve().parent)
-    dirs.append(Path(__file__).resolve().parent.parent)
-    return dirs
-
-
-def configure_ocr() -> str | None:
-    """Point MuPDF's built-in Tesseract at bundled language data, if present.
-
-    PyMuPDF ships the Tesseract engine itself; it only needs *.traineddata files.
-    Must run before worker processes start (they inherit the environment).
-    """
-    if os.environ.get("TESSDATA_PREFIX"):
-        return os.environ["TESSDATA_PREFIX"]
-    for base in resource_dirs():
-        d = base / "tessdata"
-        if d.is_dir() and any(d.glob("*.traineddata")):
-            os.environ["TESSDATA_PREFIX"] = str(d)
-            return str(d)
-    for d in (Path(r"C:\Program Files\Tesseract-OCR\tessdata"),
-              Path(r"C:\Program Files (x86)\Tesseract-OCR\tessdata")):
-        if d.is_dir():
-            os.environ["TESSDATA_PREFIX"] = str(d)
-            return str(d)
-    return None
-
-
-def available_ocr_languages() -> list[str]:
-    d = os.environ.get("TESSDATA_PREFIX")
-    if not d or not Path(d).is_dir():
-        return []
-    return sorted(p.stem for p in Path(d).glob("*.traineddata") if p.stem != "osd")
-
-
 def render_icon(size: int = 256) -> QPixmap:
     """Draw a folded PDF page with the Markdown mark."""
     pm = QPixmap(size, size)
@@ -132,34 +101,44 @@ class ConvertWorker(QThread):
         super().__init__(parent)
         self.jobs = jobs
         self.workers = workers
-        self._pool: ProcessPoolExecutor | None = None
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        self._cancelled = True
-        if self._pool is not None:
-            self._pool.shutdown(wait=False, cancel_futures=True)
+        self.control = ConversionControl()
 
     def run(self) -> None:
         cancelled = {"ok": False, "cancelled": True, "error": "Cancelled"}
+        remaining = dict(self.jobs)
+        try:
+            for row, result in self._run_jobs(cancelled):
+                self.file_done.emit(row, result)
+                del remaining[row]
+        except Exception as exc:  # pool startup or submission could fail
+            result = cancelled if self.control.cancelled else {
+                "ok": False, "error": f"{type(exc).__name__}: {exc}",
+            }
+            for row in remaining:
+                self.file_done.emit(row, result)
+
+    def _run_jobs(self, cancelled: dict) -> Iterator[tuple[int, dict]]:
         if self.workers <= 1:
             for row, job in self.jobs:
-                self.file_done.emit(row, dict(cancelled) if self._cancelled else _work(job))
+                yield row, _work(job, self.control)
             return
-        with ProcessPoolExecutor(max_workers=self.workers) as pool:
-            self._pool = pool
-            futures = {pool.submit(_work, job): row for row, job in self.jobs}
-            if self._cancelled:
-                pool.shutdown(wait=False, cancel_futures=True)
+        with ProcessPoolExecutor(max_workers=self.workers, initializer=_init_worker,
+                                 initargs=(self.control,)) as pool:
+            futures = {}
+            for row, job in self.jobs:
+                if self.control.cancelled:
+                    yield row, cancelled
+                    continue
+                try:
+                    futures[pool.submit(_work, job)] = row
+                except Exception as exc:
+                    yield row, {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             for fut in as_completed(futures):
-                row = futures[fut]
                 try:
                     result = fut.result()
-                except CancelledError:
-                    result = dict(cancelled)
                 except Exception as exc:  # worker crashed
                     result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                self.file_done.emit(row, result)
+                yield futures[fut], result
 
 
 # --------------------------------------------------------------------------- #
@@ -178,7 +157,7 @@ class MainWindow(QMainWindow):
         self.results: list[dict | None] = []
         self.worker: ConvertWorker | None = None
         self.started_at = 0.0
-        self.pending = 0
+        self.close_when_finished = False
 
         self._build_ui()
         self._build_menu()
@@ -245,11 +224,13 @@ class MainWindow(QMainWindow):
         self.cb_ocr.addItem("Force – OCR every page", "force")
         self.ocr_lang = QComboBox()
         self.ocr_lang.setEditable(True)
-        langs = available_ocr_languages()
-        self.ocr_lang.addItems(langs or ["eng"])
-        if "hin" in langs and "eng" in langs:
-            self.ocr_lang.addItem("eng+hin")
-        self.ocr_lang.setToolTip("Tesseract language code(s), e.g. eng, hin, eng+hin")
+        self.ocr_lang.setInsertPolicy(QComboBox.NoInsert)
+        for code, label in OCR_LANGUAGE_LABELS.items():
+            self.ocr_lang.addItem(label, code)
+        for code in available_ocr_languages():
+            if code not in OCR_LANGUAGE_LABELS:
+                self.ocr_lang.addItem(code, code)
+        self.ocr_lang.setToolTip("Language used to read scanned or unreadable text. Custom Tesseract codes are accepted.")
         self.chk_headers = QCheckBox("Remove running headers, footers and page numbers")
         self.chk_tables = QCheckBox("Detect tables")
         self.chk_columns = QCheckBox("Detect multi-column layout")
@@ -262,12 +243,13 @@ class MainWindow(QMainWindow):
         opt_box = QGroupBox("Options")
         form = QFormLayout(opt_box)
         form.addRow("OCR:", self.cb_ocr)
-        form.addRow("OCR language:", self.ocr_lang)
-        if not os.environ.get("TESSDATA_PREFIX"):
-            note = QLabel("OCR language data not found – scanned pages will be reported, not read.")
-            note.setWordWrap(True)
-            note.setStyleSheet(f"color: {WARN_COLOR.name()};")
-            form.addRow("", note)
+        form.addRow("Document language:", self.ocr_lang)
+        self.ocr_note = QLabel()
+        self.ocr_note.setWordWrap(True)
+        self.ocr_note.setStyleSheet(f"color: {WARN_COLOR.name()};")
+        form.addRow("", self.ocr_note)
+        self.cb_ocr.currentIndexChanged.connect(self._update_ocr_language)
+        self.ocr_lang.currentTextChanged.connect(self._update_ocr_language)
         for chk in (self.chk_headers, self.chk_tables, self.chk_columns, self.chk_images, self.chk_markers):
             form.addRow("", chk)
         form.addRow("Password:", self.password)
@@ -279,9 +261,11 @@ class MainWindow(QMainWindow):
         f = self.btn_convert.font()
         f.setBold(True)
         self.btn_convert.setFont(f)
+        self.btn_pause = QPushButton("Pause")
         self.btn_cancel = QPushButton("Cancel")
         self.btn_open_dir = QPushButton("Open output folder")
         self.btn_convert.clicked.connect(self.start_conversion)
+        self.btn_pause.clicked.connect(self.toggle_pause)
         self.btn_cancel.clicked.connect(self.cancel_conversion)
         self.btn_open_dir.clicked.connect(self.open_output_folder)
         self.progress = QProgressBar()
@@ -289,6 +273,7 @@ class MainWindow(QMainWindow):
         self.progress.setFormat("%v / %m")
         act_row = QHBoxLayout()
         act_row.addWidget(self.btn_convert, 1)
+        act_row.addWidget(self.btn_pause)
         act_row.addWidget(self.btn_cancel)
         act_row.addWidget(self.btn_open_dir)
 
@@ -360,7 +345,12 @@ class MainWindow(QMainWindow):
         self.out_edit.setText(s.value("output/dir", "", type=str))
         idx = self.cb_ocr.findData(s.value("opt/ocr", "auto", type=str))
         self.cb_ocr.setCurrentIndex(max(idx, 0))
-        self.ocr_lang.setCurrentText(s.value("opt/ocr_lang", "eng", type=str))
+        code = s.value("opt/ocr_lang", "eng", type=str)
+        idx = self.ocr_lang.findData(code)
+        if idx >= 0:
+            self.ocr_lang.setCurrentIndex(idx)
+        else:
+            self.ocr_lang.setEditText(code)
         self.chk_headers.setChecked(s.value("opt/headers", True, type=bool))
         self.chk_tables.setChecked(s.value("opt/tables", True, type=bool))
         self.chk_columns.setChecked(s.value("opt/columns", True, type=bool))
@@ -374,7 +364,7 @@ class MainWindow(QMainWindow):
         s.setValue("output/custom", self.rb_custom.isChecked())
         s.setValue("output/dir", self.out_edit.text())
         s.setValue("opt/ocr", self.cb_ocr.currentData())
-        s.setValue("opt/ocr_lang", self.ocr_lang.currentText())
+        s.setValue("opt/ocr_lang", self._ocr_language_code())
         s.setValue("opt/headers", self.chk_headers.isChecked())
         s.setValue("opt/tables", self.chk_tables.isChecked())
         s.setValue("opt/columns", self.chk_columns.isChecked())
@@ -383,6 +373,8 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- files
     def add_paths(self, paths: list[Path]) -> None:
+        if self.is_running():
+            return
         known = {os.path.normcase(str(f.resolve())) for f in self.files}
         added = 0
         for f in collect_pdfs(paths):
@@ -408,6 +400,8 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
     def add_files_dialog(self) -> None:
+        if self.is_running():
+            return
         start = self.settings.value("last_dir", str(Path.home()), type=str)
         names, _ = QFileDialog.getOpenFileNames(self, "Add PDF files", start, "PDF files (*.pdf)")
         if names:
@@ -415,6 +409,8 @@ class MainWindow(QMainWindow):
             self.add_paths([Path(n) for n in names])
 
     def add_folder_dialog(self) -> None:
+        if self.is_running():
+            return
         start = self.settings.value("last_dir", str(Path.home()), type=str)
         d = QFileDialog.getExistingDirectory(self, "Add folder (searched recursively)", start)
         if d:
@@ -448,21 +444,38 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------- drag and drop
     def dragEnterEvent(self, e) -> None:
-        if e.mimeData().hasUrls() and any(u.isLocalFile() for u in e.mimeData().urls()):
+        if not self.is_running() and e.mimeData().hasUrls() and any(u.isLocalFile() for u in e.mimeData().urls()):
             e.acceptProposedAction()
 
     def dropEvent(self, e) -> None:
+        if self.is_running():
+            e.ignore()
+            return
         self.add_paths([Path(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()])
         e.acceptProposedAction()
 
     # ---------------------------------------------------------- conversion
     def is_running(self) -> bool:
-        return self.worker is not None and self.worker.isRunning()
+        return self.worker is not None
+
+    def _ocr_language_code(self) -> str:
+        text = self.ocr_lang.currentText().strip()
+        idx = self.ocr_lang.findText(text)
+        return self.ocr_lang.itemData(idx) if idx >= 0 else text or "eng"
+
+    def _update_ocr_language(self) -> None:
+        enabled = self.cb_ocr.currentData() != "off"
+        self.ocr_lang.setEnabled(enabled and not self.is_running())
+        path = find_tessdata()
+        missing = missing_ocr_languages(path, self._ocr_language_code()) if path else []
+        self.ocr_note.setText(f"Missing OCR language data: {', '.join(missing)}" if missing else
+                              "OCR language data not found in the configured or bundled folders.")
+        self.ocr_note.setVisible(enabled and (bool(missing) or not path))
 
     def _options(self) -> Options:
         return Options(
             ocr=self.cb_ocr.currentData(),
-            ocr_language=self.ocr_lang.currentText().strip() or "eng",
+            ocr_language=self._ocr_language_code(),
             remove_headers=self.chk_headers.isChecked(),
             tables=self.chk_tables.isChecked(),
             detect_columns=self.chk_columns.isChecked(),
@@ -493,11 +506,13 @@ class MainWindow(QMainWindow):
             self.results[row] = None
             self._set_row(row, status="Converting…", color=None, pages="", fidelity="", output="")
 
-        self.pending = len(jobs)
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
+        self._on_selection()
         self.started_at = time.perf_counter()
-        workers = max(1, min(os.cpu_count() or 1, len(jobs)))
+        workers = min(os.cpu_count() or 1, len(jobs))
+        if sys.platform == "win32":
+            workers = min(workers, 61)  # ProcessPoolExecutor's Windows limit
         self.worker = ConvertWorker(jobs, workers, self)
         self.worker.file_done.connect(self._on_file_done)
         self.worker.finished.connect(self._on_finished)
@@ -505,10 +520,23 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Converting {len(jobs)} file(s) using {workers} worker(s)…")
         self._update_buttons()
 
+    def toggle_pause(self) -> None:
+        if self.worker is None or self.worker.control.cancelled:
+            return
+        control = self.worker.control
+        if control.paused:
+            control.resume()
+            self.statusBar().showMessage("Conversion resumed.")
+        else:
+            control.pause()
+            self.statusBar().showMessage("Paused. Active steps stop at their next checkpoint.")
+        self._update_buttons()
+
     def cancel_conversion(self) -> None:
-        if self.is_running():
-            self.worker.cancel()
-            self.statusBar().showMessage("Cancelling – files already in progress will finish…")
+        if self.worker is not None:
+            self.worker.control.cancel()
+            self.statusBar().showMessage("Cancelling at the next checkpoint…")
+            self._update_buttons()
 
     def _on_file_done(self, row: int, r: dict) -> None:
         if row >= len(self.results):
@@ -538,13 +566,20 @@ class MainWindow(QMainWindow):
         done = [r for r in self.results if r]
         ok = sum(1 for r in done if r.get("ok"))
         failed = sum(1 for r in done if not r.get("ok") and not r.get("cancelled"))
+        cancelled = sum(1 for r in done if r.get("cancelled"))
         secs = time.perf_counter() - self.started_at
         msg = f"Converted {ok}/{len(self.files)} file(s) in {secs:.1f}s"
         if failed:
             msg += f" – {failed} failed (select a row to see why)"
+        if cancelled:
+            msg += f" – {cancelled} cancelled"
         self.statusBar().showMessage(msg)
+        self.worker.deleteLater()
         self.worker = None
         self._update_buttons()
+        if self.close_when_finished:
+            self.close()
+            return
         if self.table.currentRow() < 0 and self.table.rowCount():
             self.table.selectRow(0)
 
@@ -632,7 +667,13 @@ class MainWindow(QMainWindow):
         running = self.is_running()
         has_files = bool(self.files)
         self.btn_convert.setEnabled(has_files and not running)
-        self.btn_cancel.setEnabled(running)
+        control = self.worker.control if running else None
+        can_control = control is not None and not control.cancelled
+        self.btn_pause.setText("Resume" if can_control and control.paused else "Pause")
+        self.btn_pause.setEnabled(can_control)
+        self.btn_cancel.setEnabled(can_control)
+        self.cb_ocr.setEnabled(not running)
+        self._update_ocr_language()
         for w in (self.btn_add, self.btn_add_dir):
             w.setEnabled(not running)
         self.btn_remove.setEnabled(not running and bool(self.table.selectedIndexes()))
@@ -696,19 +737,23 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def closeEvent(self, e) -> None:
-        if self.is_running():
-            ans = QMessageBox.question(self, APP_NAME, "A conversion is running. Cancel it and quit?")
-            if ans != QMessageBox.Yes:
+        if self.worker is not None:
+            if self.close_when_finished:
                 e.ignore()
                 return
-            self.worker.cancel()
-            self.worker.wait()
+            if QMessageBox.question(self, APP_NAME, "A conversion is running. Cancel it and quit?") != QMessageBox.Yes:
+                e.ignore()
+                return
+            if self.worker is not None:
+                self.close_when_finished = True
+                self.cancel_conversion()
+                e.ignore()
+                return
         self._save_settings()
         e.accept()
 
 
 def main() -> int:
-    configure_ocr()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG_NAME)
