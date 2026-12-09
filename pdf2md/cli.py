@@ -8,9 +8,11 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .control import ConversionCancelled, ConversionControl
 from .converter import Options, convert
+from .ocr import AUTO_LANGUAGE, FORCE_DETECT, SCAN_QUALITIES
 
 _worker_control: ConversionControl | None = None
 
@@ -30,7 +32,8 @@ def _collect(inputs: list[str], recursive: bool) -> list[Path]:
         elif p.is_file():
             found.append(p)
         else:  # glob pattern (Windows shells don't expand them)
-            found.extend(sorted(Path(m) for m in glob.glob(raw, recursive=True) if Path(m).is_file()))
+            matches = map(Path, glob.glob(raw, recursive=True))
+            found.extend(sorted(p for p in matches if p.suffix.lower() == ".pdf" and p.is_file()))
     unique, seen = [], set()
     for f in found:
         key = os.path.normcase(str(f.resolve()))
@@ -53,6 +56,23 @@ def _plan(files: list[Path], out_dir: str | None) -> list[tuple[Path, Path, str]
     return plans
 
 
+def _worker_count(job_count: int, requested: int = 0) -> int:
+    workers = max(1, min(requested or (os.cpu_count() or 1), job_count))
+    return min(workers, 61) if sys.platform == "win32" else workers
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    draft = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            draft = Path(stream.name)
+            stream.write(data)
+        draft.replace(path)
+    finally:
+        if draft is not None:
+            draft.unlink(missing_ok=True)
+
+
 def _work(job: tuple[Path, Path, str, Options], control: ConversionControl | None = None) -> dict:
     src, folder, stem, opts = job
     t0 = time.perf_counter()
@@ -62,14 +82,14 @@ def _work(job: tuple[Path, Path, str, Options], control: ConversionControl | Non
         res = convert(src, opts, name=stem, checkpoint=checkpoint)
         if checkpoint:
             checkpoint()
-        # Once publishing starts, finish the Markdown and its assets together.
+        # Publish the Markdown after its referenced assets are available.
         folder.mkdir(parents=True, exist_ok=True)
         out = folder / f"{stem}.md"
-        out.write_text(res.markdown, encoding="utf-8", newline="\n")
         for rel, data in res.assets.items():
             target = folder / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            _write_atomic(target, data)
+        _write_atomic(out, res.markdown.encode("utf-8"))
         return {"src": str(src), "out": str(out), "ok": True,
                 "report": res.report.as_dict(), "secs": time.perf_counter() - t0}
     except ConversionCancelled:
@@ -111,10 +131,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", help="output folder (default: next to each PDF)")
     ap.add_argument("-r", "--recursive", action="store_true", help="search folders recursively")
     ap.add_argument("-j", "--jobs", type=int, default=0, help="parallel workers (default: CPU count)")
-    ap.add_argument("--ocr", choices=["auto", "off", "force"], default="auto",
-                    help="auto = OCR only scanned/garbled pages (needs Tesseract)")
-    ap.add_argument("--ocr-lang", default="eng", help="Tesseract languages, e.g. eng+hin")
+    ap.add_argument("--ocr", choices=["auto", "off", "force", FORCE_DETECT], default="auto",
+                    help="when to run OCR: automatically on scans, never, or on every page")
+    ap.add_argument("--ocr-lang", default=AUTO_LANGUAGE,
+                    help="auto detects English, Hindi, and Kannada; or specify codes such as eng+kan")
     ap.add_argument("--ocr-dpi", type=int, default=300)
+    ap.add_argument("--ocr-quality", choices=SCAN_QUALITIES, default="quick",
+                    help="deep compares two OCR passes at different settings")
     ap.add_argument("--keep-headers", action="store_true", help="keep running headers/footers/page numbers")
     ap.add_argument("--no-tables", action="store_true", help="disable table detection")
     ap.add_argument("--no-columns", action="store_true", help="disable multi-column detection")
@@ -130,13 +153,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     opts = Options(
-        ocr=args.ocr, ocr_language=args.ocr_lang, ocr_dpi=args.ocr_dpi,
+        ocr=args.ocr, ocr_language=args.ocr_lang, ocr_dpi=args.ocr_dpi, ocr_quality=args.ocr_quality,
         remove_headers=not args.keep_headers, tables=not args.no_tables,
         detect_columns=not args.no_columns, images=args.images,
         page_markers=args.page_markers, password=args.password,
     )
     jobs = [(src, folder, stem, opts) for src, folder, stem in _plan(files, args.output)]
-    workers = max(1, min(args.jobs or (os.cpu_count() or 1), len(jobs)))
+    workers = _worker_count(len(jobs), args.jobs)
 
     t0 = time.perf_counter()
     results: list[dict] = []

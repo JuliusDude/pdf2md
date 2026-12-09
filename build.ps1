@@ -5,20 +5,21 @@
 .EXAMPLE
   .\build.ps1                         # folder build:   dist\PDF2MD\PDF2MD.exe
   .\build.ps1 -OneFile                # single file:    dist\PDF2MD.exe
-  .\build.ps1 -Installer              # + setup file:   dist\PDF2MD-Setup-1.1.0.exe (needs Inno Setup 6)
-  .\build.ps1 -OcrLangs eng           # bundle English only (default: eng, hin)
+  .\build.ps1 -Installer              # + setup file:   dist\PDF2MD-Setup-1.2.0.exe (needs Inno Setup 6)
+  .\build.ps1 -OcrLangs eng           # bundle English only (default: eng, hin, kan)
   .\build.ps1 -OcrLangs none          # no OCR data (smaller download)
 #>
 param(
     [switch]$OneFile,
     [switch]$Installer,
-    [string[]]$OcrLangs = @("eng", "hin")
+    [string[]]$OcrLangs = @("eng", "hin", "kan")
 )
 
 $ErrorActionPreference = "Stop"
+if ($Installer -and $OneFile) { throw "-Installer packages the folder build; run without -OneFile." }
 Set-Location $PSScriptRoot
 $AppName = "PDF2MD"
-$Version = "1.1.0"
+$Version = "1.2.0"
 
 # 1. Isolated build environment -------------------------------------------
 if (-not (Test-Path ".venv")) {
@@ -31,7 +32,7 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install -r requirements.txt pyinstaller --quiet
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
 
-# 2. OCR language data (PyMuPDF has Tesseract built in; it only needs these) -
+# 2. OCR language data ---------------------------------------------------
 $ocrData = @()
 if ($OcrLangs -notcontains "none") {
     New-Item -ItemType Directory -Force -Path "tessdata" | Out-Null
@@ -55,6 +56,7 @@ $piArgs = @(
     "--noconfirm", "--clean", "--windowed",
     "--name", $AppName,
     "--icon", "build\app.ico",
+    "--additional-hooks-dir", "tools\hooks",
     "--exclude-module", "tkinter",
     "--exclude-module", "PySide6.QtNetwork",
     "--exclude-module", "PySide6.QtQml",
@@ -73,12 +75,14 @@ Write-Host "`nBuilt: $exe" -ForegroundColor Green
 
 # 5. Optional installer (Inno Setup 6) ----------------------------------------
 if ($Installer) {
-    if ($OneFile) { throw "-Installer packages the folder build; run without -OneFile." }
     $iscc = @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $iscc) {
+        $iscc = (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    }
     if (-not $iscc) { throw "Inno Setup 6 not found. Install it from https://jrsoftware.org/isdl.php" }
     & $iscc "/DAppVersion=$Version" installer.iss
     if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }

@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence,
                            QPainter, QPainterPath, QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
@@ -17,13 +17,15 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QTextBrowser, QVBoxLayout, QWidget)
+                               QTextBrowser, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from . import __version__
-from .cli import _init_worker, _plan, _work
+from .cli import _init_worker, _plan, _work, _worker_count
 from .control import ConversionControl
 from .converter import Options
-from .ocr import available_ocr_languages, find_tessdata, missing_ocr_languages
+from .ocr import (AUTO_LANGUAGE, FORCE_DETECT, available_ocr_languages, detection_language,
+                  find_tessdata, missing_ocr_languages)
+from .tour import TourStep, Walkthrough
 
 APP_NAME = "PDF to Markdown"
 ORG_NAME = "pdf2md"
@@ -33,9 +35,12 @@ OK_COLOR = QColor("#12805c")
 WARN_COLOR = QColor("#a15c00")
 BAD_COLOR = QColor("#c4312b")
 OCR_LANGUAGE_LABELS = {
+    AUTO_LANGUAGE: "Detect automatically",
     "eng": "English",
     "hin": "Hindi (हिन्दी)",
+    "kan": "Kannada (ಕನ್ನಡ)",
     "eng+hin": "English + Hindi",
+    "eng+kan": "English + Kannada",
 }
 
 
@@ -158,6 +163,7 @@ class MainWindow(QMainWindow):
         self.worker: ConvertWorker | None = None
         self.started_at = 0.0
         self.close_when_finished = False
+        self.walkthrough: Walkthrough | None = None
 
         self._build_ui()
         self._build_menu()
@@ -192,7 +198,9 @@ class MainWindow(QMainWindow):
         self.btn_add_dir.clicked.connect(self.add_folder_dialog)
         self.btn_remove.clicked.connect(self.remove_selected)
         self.btn_clear.clicked.connect(self.clear_files)
-        file_btns = QHBoxLayout()
+        self.file_controls = QWidget()
+        file_btns = QHBoxLayout(self.file_controls)
+        file_btns.setContentsMargins(0, 0, 0, 0)
         for b in (self.btn_add, self.btn_add_dir, self.btn_remove, self.btn_clear):
             file_btns.addWidget(b)
         file_btns.addStretch()
@@ -212,16 +220,23 @@ class MainWindow(QMainWindow):
         out_row.addWidget(self.rb_custom)
         out_row.addWidget(self.out_edit, 1)
         out_row.addWidget(self.btn_out)
-        out_box = QGroupBox("Output")
-        out_lay = QVBoxLayout(out_box)
+        out_row.addWidget(self._info_button(
+            "Output folder", "Save each Markdown file next to its PDF, or choose one folder for the entire batch.",
+        ))
+        self.out_box = QGroupBox("Output")
+        out_lay = QVBoxLayout(self.out_box)
         out_lay.addWidget(self.rb_same)
         out_lay.addLayout(out_row)
 
         # Options ------------------------------------------------------------
         self.cb_ocr = QComboBox()
-        self.cb_ocr.addItem("Auto – only scanned / unreadable pages", "auto")
+        self.cb_ocr.addItem("Auto – reread scans and unreadable pages", "auto")
         self.cb_ocr.addItem("Off", "off")
         self.cb_ocr.addItem("Force – OCR every page", "force")
+        self.ocr_quality = QComboBox()
+        self.ocr_quality.addItem("Quick Scan", "quick")
+        self.ocr_quality.addItem("Deep Scan", "deep")
+        self.ocr_quality.setToolTip("Deep Scan compares a standard and a higher-resolution OCR pass.")
         self.ocr_lang = QComboBox()
         self.ocr_lang.setEditable(True)
         self.ocr_lang.setInsertPolicy(QComboBox.NoInsert)
@@ -230,7 +245,7 @@ class MainWindow(QMainWindow):
         for code in available_ocr_languages():
             if code not in OCR_LANGUAGE_LABELS:
                 self.ocr_lang.addItem(code, code)
-        self.ocr_lang.setToolTip("Language used to read scanned or unreadable text. Custom Tesseract codes are accepted.")
+        self.ocr_lang.setToolTip("Detect languages automatically or choose a language for OCR.")
         self.chk_headers = QCheckBox("Remove running headers, footers and page numbers")
         self.chk_tables = QCheckBox("Detect tables")
         self.chk_columns = QCheckBox("Detect multi-column layout")
@@ -240,10 +255,23 @@ class MainWindow(QMainWindow):
         self.password.setEchoMode(QLineEdit.Password)
         self.password.setPlaceholderText("Only for encrypted PDFs")
 
-        opt_box = QGroupBox("Options")
-        form = QFormLayout(opt_box)
-        form.addRow("OCR:", self.cb_ocr)
-        form.addRow("Document language:", self.ocr_lang)
+        self.opt_box = QGroupBox("Options")
+        form = QFormLayout(self.opt_box)
+        self._add_help_row(
+            form, "Document language", self.ocr_lang,
+            "Detect automatically recognizes English, Hindi, and Kannada on the same page using the installed models. "
+            "Choose a language or combination if you want to guide OCR.",
+        )
+        self._add_help_row(
+            form, "OCR mode", self.cb_ocr,
+            "Auto rereads scans and unreadable pages. Off uses the PDF's embedded text. "
+            "Force rereads every page. Document language controls what OCR tries to recognize.",
+        )
+        self._add_help_row(
+            form, "Scan quality", self.ocr_quality,
+            "Quick Scan runs one pass. Deep Scan compares a second, higher-resolution pass and favors complete, "
+            "confident results. Deep Scan takes longer, and the output may still need proofreading.",
+        )
         self.ocr_note = QLabel()
         self.ocr_note.setWordWrap(True)
         self.ocr_note.setStyleSheet(f"color: {WARN_COLOR.name()};")
@@ -271,7 +299,9 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
         self.progress.setFormat("%v / %m")
-        act_row = QHBoxLayout()
+        self.conversion_controls = QWidget()
+        act_row = QHBoxLayout(self.conversion_controls)
+        act_row.setContentsMargins(0, 0, 0, 0)
         act_row.addWidget(self.btn_convert, 1)
         act_row.addWidget(self.btn_pause)
         act_row.addWidget(self.btn_cancel)
@@ -289,17 +319,21 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.preview, "Preview")
         self.tabs.addTab(self.source, "Markdown")
         self.tabs.addTab(self.details, "Report")
+        self.tabs.setCornerWidget(self._info_button(
+            "Conversion results", "Select a file to see its preview, editable Markdown output, and conversion report. "
+            "Fidelity measures how much extracted text reached the output. Check OCR against the PDF for exact wording.",
+        ))
 
         # Layout -------------------------------------------------------------
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addLayout(file_btns)
+        ll.addWidget(self.file_controls)
         ll.addWidget(self.hint)
         ll.addWidget(self.table, 1)
-        ll.addWidget(out_box)
-        ll.addWidget(opt_box)
-        ll.addLayout(act_row)
+        ll.addWidget(self.out_box)
+        ll.addWidget(self.opt_box)
+        ll.addWidget(self.conversion_controls)
         ll.addWidget(self.progress)
 
         self.splitter = QSplitter(Qt.Horizontal)
@@ -315,6 +349,24 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready")
 
+    def _info_button(self, topic: str, description: str) -> QToolButton:
+        button = QToolButton()
+        button.setAutoRaise(True)
+        button.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxInformation))
+        button.setIconSize(QSize(16, 16))
+        button.setAccessibleName(f"Help with {topic}")
+        button.setToolTip(f"Help with {topic}")
+        button.clicked.connect(lambda: QMessageBox.information(self, topic, description))
+        return button
+
+    def _add_help_row(self, form: QFormLayout, title: str, field: QWidget, description: str) -> None:
+        label = QLabel(f"{title}:")
+        label.setBuddy(field)
+        row = QHBoxLayout()
+        row.addWidget(field, 1)
+        row.addWidget(self._info_button(title, description))
+        form.addRow(label, row)
+
     def _build_menu(self) -> None:
         m_file = self.menuBar().addMenu("&File")
         a_add = QAction("&Add files…", self, shortcut=QKeySequence(QKeySequence.StandardKey.Open), triggered=self.add_files_dialog)
@@ -329,7 +381,39 @@ class MainWindow(QMainWindow):
         self.table.addAction(a_del)
         self.table.setContextMenuPolicy(Qt.ActionsContextMenu)
         m_help = self.menuBar().addMenu("&Help")
+        m_help.addAction(QAction("&Getting started…", self, triggered=self.start_walkthrough))
         m_help.addAction(QAction("&About", self, triggered=self.about))
+
+    def maybe_start_walkthrough(self) -> None:
+        if not self.settings.value("help/walkthrough_seen", False, type=bool):
+            self.start_walkthrough()
+
+    def start_walkthrough(self) -> None:
+        if self.walkthrough is not None:
+            return
+        steps = [
+            TourStep(self.file_controls, "Add your PDFs",
+                     "Add individual files or an entire folder. You can also drag PDFs onto the window."),
+            TourStep(self.out_box, "Choose where to save",
+                     "Save each Markdown file beside its PDF, or choose a custom folder for the batch."),
+            TourStep(self.opt_box, "Set up OCR",
+                     "Keep Detect automatically for English, Hindi, and Kannada. Set OCR mode to Force if text "
+                     "is missing, or choose Deep Scan for a hard-to-read scan."),
+            TourStep(self.conversion_controls, "Convert and control the batch",
+                     "Click Convert. While the batch runs, you can pause, resume, or cancel it."),
+            TourStep(self.tabs.tabBar(), "Review your results",
+                     "Select a file to see its Preview, Markdown, and Report. Double-click the file to open "
+                     "the Markdown in your default editor."),
+        ]
+        self.walkthrough = Walkthrough(self, self.centralWidget(), steps)
+        self.walkthrough.finished.connect(self._finish_walkthrough)
+        self.walkthrough.show()
+
+    def _finish_walkthrough(self) -> None:
+        self.settings.setValue("help/walkthrough_seen", True)
+        self.settings.sync()
+        self.walkthrough.deleteLater()
+        self.walkthrough = None
 
     # ------------------------------------------------------------ settings
     def _load_settings(self) -> None:
@@ -343,9 +427,15 @@ class MainWindow(QMainWindow):
         custom = s.value("output/custom", False, type=bool)
         (self.rb_custom if custom else self.rb_same).setChecked(True)
         self.out_edit.setText(s.value("output/dir", "", type=str))
-        idx = self.cb_ocr.findData(s.value("opt/ocr", "auto", type=str))
+        mode = s.value("opt/ocr", "auto", type=str)
+        idx = self.cb_ocr.findData("force" if mode == FORCE_DETECT else mode)
         self.cb_ocr.setCurrentIndex(max(idx, 0))
-        code = s.value("opt/ocr_lang", "eng", type=str)
+        idx = self.ocr_quality.findData(s.value("opt/ocr_quality", "quick", type=str))
+        self.ocr_quality.setCurrentIndex(max(idx, 0))
+        legacy_code = s.value("opt/ocr_lang", "eng", type=str)
+        code = s.value("opt/document_language", AUTO_LANGUAGE if legacy_code == "eng" else legacy_code, type=str)
+        if mode == FORCE_DETECT:
+            code = AUTO_LANGUAGE
         idx = self.ocr_lang.findData(code)
         if idx >= 0:
             self.ocr_lang.setCurrentIndex(idx)
@@ -364,7 +454,8 @@ class MainWindow(QMainWindow):
         s.setValue("output/custom", self.rb_custom.isChecked())
         s.setValue("output/dir", self.out_edit.text())
         s.setValue("opt/ocr", self.cb_ocr.currentData())
-        s.setValue("opt/ocr_lang", self._ocr_language_code())
+        s.setValue("opt/ocr_quality", self.ocr_quality.currentData())
+        s.setValue("opt/document_language", self._ocr_language_code())
         s.setValue("opt/headers", self.chk_headers.isChecked())
         s.setValue("opt/tables", self.chk_tables.isChecked())
         s.setValue("opt/columns", self.chk_columns.isChecked())
@@ -461,21 +552,28 @@ class MainWindow(QMainWindow):
     def _ocr_language_code(self) -> str:
         text = self.ocr_lang.currentText().strip()
         idx = self.ocr_lang.findText(text)
-        return self.ocr_lang.itemData(idx) if idx >= 0 else text or "eng"
+        return self.ocr_lang.itemData(idx) if idx >= 0 else text or AUTO_LANGUAGE
 
     def _update_ocr_language(self) -> None:
-        enabled = self.cb_ocr.currentData() != "off"
-        self.ocr_lang.setEnabled(enabled and not self.is_running())
+        mode = self.cb_ocr.currentData()
+        language = self._ocr_language_code()
+        self.ocr_quality.setEnabled(mode != "off" and not self.is_running())
+        self.ocr_lang.setEnabled(mode != "off" and not self.is_running())
         path = find_tessdata()
-        missing = missing_ocr_languages(path, self._ocr_language_code()) if path else []
+        if language == AUTO_LANGUAGE:
+            self.ocr_note.setText("Automatic language recognition needs English, Hindi, or Kannada OCR data.")
+            self.ocr_note.setVisible(mode != "off" and (not path or not detection_language(path)))
+            return
+        missing = missing_ocr_languages(path, language) if path else []
         self.ocr_note.setText(f"Missing OCR language data: {', '.join(missing)}" if missing else
                               "OCR language data not found in the configured or bundled folders.")
-        self.ocr_note.setVisible(enabled and (bool(missing) or not path))
+        self.ocr_note.setVisible(mode != "off" and (bool(missing) or not path))
 
     def _options(self) -> Options:
         return Options(
             ocr=self.cb_ocr.currentData(),
             ocr_language=self._ocr_language_code(),
+            ocr_quality=self.ocr_quality.currentData(),
             remove_headers=self.chk_headers.isChecked(),
             tables=self.chk_tables.isChecked(),
             detect_columns=self.chk_columns.isChecked(),
@@ -510,9 +608,7 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self._on_selection()
         self.started_at = time.perf_counter()
-        workers = min(os.cpu_count() or 1, len(jobs))
-        if sys.platform == "win32":
-            workers = min(workers, 61)  # ProcessPoolExecutor's Windows limit
+        workers = _worker_count(len(jobs))
         self.worker = ConvertWorker(jobs, workers, self)
         self.worker.file_done.connect(self._on_file_done)
         self.worker.finished.connect(self._on_finished)
@@ -620,12 +716,13 @@ class MainWindow(QMainWindow):
             self.details.setPlainText(f"{self.files[row]}\n\n{r.get('error', '')}")
             self.tabs.setCurrentWidget(self.details)
             return
-        out = Path(r["out"])
+        out = Path(r["out"]).resolve()
+        output_error = None
         try:
             md = out.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             md = ""
-            self.details.setPlainText(f"Cannot read {out}:\n{exc}")
+            output_error = f"Cannot read the Markdown output: {exc}"
         self.preview.setSearchPaths([str(out.parent)])
         self.preview.setMarkdown(md)
         self.source.setPlainText(md)
@@ -642,12 +739,15 @@ class MainWindow(QMainWindow):
         ]
         if rep["warnings"]:
             lines += ["", "Warnings:"] + [f"  • {w}" for w in rep["warnings"]]
+        if output_error:
+            lines += ["", output_error]
+            self.tabs.setCurrentWidget(self.details)
         self.details.setPlainText("\n".join(lines))
 
     def _open_result(self, row: int) -> None:
         r = self.results[row] if 0 <= row < len(self.results) else None
         if r and r.get("ok"):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(r["out"]))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(r["out"]).resolve())))
 
     def open_output_folder(self) -> None:
         row = self.table.currentRow()
@@ -660,7 +760,7 @@ class MainWindow(QMainWindow):
             folder = str(self.files[row].parent)
         else:
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(folder).resolve())))
 
     # --------------------------------------------------------------- misc
     def _update_buttons(self) -> None:
@@ -764,4 +864,5 @@ def main() -> int:
     args = [Path(a) for a in sys.argv[1:] if not a.startswith("-")]
     if args:
         win.add_paths(args)
+    QTimer.singleShot(0, win.maybe_start_walkthrough)
     return app.exec()

@@ -23,11 +23,13 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 import pymupdf
 
-from .ocr import find_tessdata, missing_ocr_languages
+from .ocr import (AUTO_LANGUAGE, FORCE_DETECT, detection_language, find_tessdata,
+                  missing_ocr_languages, recognize_unicode_page)
 from .text import alnum_counter, clean, collapse_spaces, garbled_ratio, is_cjk
 
 __all__ = ["Options", "Report", "Result", "PasswordError", "convert", "convert_to_dict"]
@@ -56,6 +58,10 @@ _ORDERED = re.compile(r"^(\d{1,9})([.)])(?=\s|$)")
 _IMAGE_MD = re.compile(r"!\[\]\(<[^>]*>\)")
 _MARKER = re.compile(r"<!-- page \d+ -->")
 _WEB_IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp", "bmp"}
+_OCR_SCRIPT_BLOCKS = {
+    "hin": ("\u0900", "\u097f"),  # Devanagari
+    "kan": ("\u0c80", "\u0cff"),  # Kannada
+}
 
 # --------------------------------------------------------------------------- #
 # Public data types
@@ -66,8 +72,8 @@ class PasswordError(RuntimeError):
 
 @dataclass
 class Options:
-    ocr: str = "auto"              # auto | off | force
-    ocr_language: str = "eng"      # Tesseract codes, e.g. "eng+hin"
+    ocr: str = "auto"              # auto | off | force | force-detect
+    ocr_language: str = AUTO_LANGUAGE  # automatic, or Tesseract codes such as "eng+kan"
     ocr_dpi: int = 300
     remove_headers: bool = True    # running headers/footers + page numbers
     detect_columns: bool = True
@@ -76,6 +82,7 @@ class Options:
     page_markers: bool = False     # insert <!-- page N --> comments
     password: str | None = None
     min_image_px: int = 48
+    ocr_quality: str = "quick"
 
 
 @dataclass
@@ -149,10 +156,6 @@ class Item:
     lines: list[Line] = field(default_factory=list)
     rows: list[list[str]] | None = None
     image: str | None = None
-
-    @property
-    def width(self) -> float:
-        return self.x1 - self.x0
 
     @property
     def cy(self) -> float:
@@ -234,6 +237,11 @@ class _Converter:
         self.checkpoint = checkpoint or (lambda: None)
         self.ocr_error: str | None = None
         self.tessdata: str | None = None
+        self.detect_language = opts.ocr == FORCE_DETECT or opts.ocr_language == AUTO_LANGUAGE
+        self.force_ocr = opts.ocr in ("force", FORCE_DETECT)
+        self.ocr_language = opts.ocr_language
+        codes = _OCR_SCRIPT_BLOCKS if self.detect_language else opts.ocr_language.split("+")
+        self.ocr_script_blocks = [_OCR_SCRIPT_BLOCKS[code] for code in codes if code in _OCR_SCRIPT_BLOCKS]
         self.report = Report(pages=len(doc))
         self.assets: dict[str, bytes] = {}
         self.img_no = 0
@@ -263,7 +271,7 @@ class _Converter:
                 f"Pages {_ranges(rep.scanned_pages)} look scanned/unreadable but OCR was unavailable"
                 + (f" ({self.ocr_error})" if self.ocr_error else " (OCR disabled)") + "."
             )
-        if self.opts.ocr == "force" and self.ocr_error and len(rep.ocr_pages) + len(rep.scanned_pages) < rep.pages:
+        if self.force_ocr and self.ocr_error and len(rep.ocr_pages) + len(rep.scanned_pages) < rep.pages:
             rep.warnings.append(f"Forced OCR was unavailable on some pages ({self.ocr_error}).")
         if rep.garbled_pages:
             rep.warnings.append(
@@ -276,23 +284,43 @@ class _Converter:
     def _flags(self) -> int:
         return TEXT_FLAGS | (pymupdf.TEXT_PRESERVE_IMAGES if self.opts.images else 0)
 
-    def _ocr(self, page: pymupdf.Page):
+    def _ocr(self, page: pymupdf.Page) -> list[dict] | None:
         self.checkpoint()
         if self.ocr_error is not None:
             return None
         try:
             if self.tessdata is None:
                 self.tessdata = find_tessdata() or pymupdf.get_tessdata()
-                missing = missing_ocr_languages(self.tessdata, self.opts.ocr_language)
+                if self.detect_language:
+                    self.ocr_language = detection_language(self.tessdata)
+                    if not self.ocr_language:
+                        raise RuntimeError("Automatic language recognition needs English, Hindi, or Kannada OCR data")
+                missing = missing_ocr_languages(self.tessdata, self.ocr_language)
                 if missing:
                     raise RuntimeError(f"Missing OCR language data: {', '.join(missing)}")
-            return page.get_textpage_ocr(
-                flags=self._flags(), language=self.opts.ocr_language,
-                dpi=self.opts.ocr_dpi, full=True, tessdata=self.tessdata,
-            )
+            if not (self.detect_language or self.opts.ocr_quality == "deep" or "kan" in self.ocr_language.split("+")):
+                textpage = page.get_textpage_ocr(
+                    flags=self._flags(), language=self.ocr_language,
+                    dpi=self.opts.ocr_dpi, full=True, tessdata=self.tessdata,
+                )
+                return page.get_text("dict", textpage=textpage)["blocks"]
+            first = recognize_unicode_page(page, self.ocr_language, self.opts.ocr_dpi, self.tessdata)
         except Exception as exc:  # Tesseract missing / language not installed
             self.ocr_error = f"{type(exc).__name__}: {exc}".strip()
             return None
+        if self.opts.ocr_quality == "deep":
+            self.checkpoint()
+            try:
+                refined = recognize_unicode_page(
+                    page, self.ocr_language, max(400, self.opts.ocr_dpi), self.tessdata,
+                    adaptive_threshold=True,
+                )
+                first = first.prefer(refined)
+            except (RuntimeError, MemoryError, ValueError) as exc:
+                self.report.warnings.append(f"Page {page.number + 1}: Deep Scan refinement failed ({exc}).")
+        if self.opts.images:
+            first.blocks.extend(b for b in page.get_text("dict", flags=self._flags())["blocks"] if b["type"] == 1)
+        return first.blocks
 
     def _extract(self, page: pymupdf.Page) -> Page:
         self.checkpoint()
@@ -304,36 +332,40 @@ class _Converter:
                 pass
         rect = page.rect
 
-        raw = None
-        if self.opts.ocr == "force":
-            tp = self._ocr(page)
-            if tp is not None:
-                raw = page.get_text("dict", textpage=tp)
+        blocks = None
+        if self.force_ocr:
+            blocks = self._ocr(page)
+            if blocks is not None:
                 self.report.ocr_pages.append(pno)
-        if raw is None:
-            raw = page.get_text("dict", flags=self._flags(), sort=False)
+        if blocks is None:
+            blocks = page.get_text("dict", flags=self._flags(), sort=False)["blocks"]
             if self.opts.ocr != "off":
                 plain = clean("".join(
-                    s["text"] for b in raw["blocks"] if b["type"] == 0
+                    s["text"] for b in blocks if b["type"] == 0
                     for l in b["lines"] for s in l["spans"]
                 ))
                 bad_ratio = garbled_ratio(plain)
-                # A single unmapped conjunct can make a Hindi word unreadable.
-                hindi_with_bad_glyphs = (
-                    bad_ratio > 0 and "hin" in self.opts.ocr_language.split("+")
-                    and any("\u0900" <= ch <= "\u097f" for ch in plain)
+                # A single unmapped conjunct can make an Indic word unreadable.
+                script_with_bad_glyphs = bad_ratio > 0 and any(
+                    start <= ch <= end for start, end in self.ocr_script_blocks for ch in plain
                 )
-                needs = bad_ratio > 0.05 or hindi_with_bad_glyphs or (
+                needs = bad_ratio > 0.05 or script_with_bad_glyphs or (
                     len(plain.strip()) < 20 and _image_coverage(page) > 0.3
                 )
-                if needs:
-                    tp = self._ocr(page) if self.opts.ocr == "auto" else None
-                    if tp is not None:
-                        raw = page.get_text("dict", textpage=tp)
+                hidden_scan = self.opts.ocr == "auto" and not needs and _has_hidden_scan_text(page)
+                if needs or hidden_scan:
+                    ocr_blocks = self._ocr(page) if self.opts.ocr == "auto" else None
+                    if ocr_blocks is not None:
                         self.report.ocr_pages.append(pno)
+                        if hidden_scan and not any(b["type"] == 0 for b in ocr_blocks):
+                            self.report.warnings.append(
+                                f"Page {pno}: OCR found no text in the scan. Kept the embedded text."
+                            )
+                        else:
+                            blocks = ocr_blocks
                     else:
                         self.report.scanned_pages.append(pno)
-            elif _image_coverage(page) > 0.3 and not any(b["type"] == 0 for b in raw["blocks"]):
+            elif _image_coverage(page) > 0.3 and not any(b["type"] == 0 for b in blocks):
                 self.report.scanned_pages.append(pno)
 
         self.checkpoint()
@@ -342,7 +374,7 @@ class _Converter:
         items: list[Item] = []
         seen: set[tuple] = set()
 
-        for b in raw["blocks"]:
+        for b in blocks:
             if b["type"] == 1:
                 if self.opts.images:
                     it = self._image_item(b, pno)
@@ -576,6 +608,22 @@ class _Converter:
 
         g0, g1 = gutter
         mid = (g0 + g1) / 2
+        # A PDF text block can contain lines from both columns on the same row.
+        def column(line: Line) -> int:
+            if line.x0 < g0 - 1 and line.x1 > g1 + 1:
+                return 0
+            return -1 if (line.x0 + line.x1) / 2 < mid else 1
+
+        ordered_items = []
+        for item in items:
+            if item.kind != "text" or item.x0 >= g0 - 1 or item.x1 <= g1 + 1:
+                ordered_items.append(item)
+                continue
+            for _, lines in groupby(item.lines, key=column):
+                part = Item("text", 0, 0, 0, 0, lines=list(lines))
+                part.refit()
+                ordered_items.append(part)
+        items = ordered_items
         spanning = sorted((it for it in items if it.x0 < g0 - 1 and it.x1 > g1 + 1), key=lambda it: it.y0)
         span_ids = {id(it) for it in spanning}
         others = [it for it in items if id(it) not in span_ids]
@@ -597,8 +645,9 @@ class _Converter:
         return regions
 
     def _find_gutter(self, items: list[Item], width: float) -> tuple[float, float] | None:
-        narrow = [it for it in items if it.width < 0.6 * width]
-        if len(narrow) < 4 or width < 50:
+        narrow = [line for item in items for line in item.lines
+                  if line.horizontal and line.x1 - line.x0 < 0.6 * width]
+        if len(narrow) < 6 or width < 50:
             return None
         cover = [0] * (int(width) + 2)
         for it in narrow:
@@ -606,30 +655,26 @@ class _Converter:
                 cover[x] += 1
         allow = len(narrow) // 8
         lo, hi = int(width * 0.25), int(width * 0.75)
-        best, start = None, None
+        gaps, start = [], None
         for x in range(lo, hi + 2):
             free = x <= hi and cover[x] <= allow
             if free and start is None:
                 start = x
             elif not free and start is not None:
-                if best is None or x - start > best[1] - best[0]:
-                    best = (start, x)
+                if x - start >= 6:
+                    gaps.append((start, x))
                 start = None
-        if best is None or best[1] - best[0] < 6:
-            return None
-        g0, g1 = best
-        left = [it for it in narrow if it.x1 <= g0 + 1]
-        right = [it for it in narrow if it.x0 >= g1 - 1]
-        nl = sum(len(it.lines) for it in left)
-        nr = sum(len(it.lines) for it in right)
-        if nl < 3 or nr < 3:
-            return None
-        ly0, ly1 = min(i.y0 for i in left), max(i.y1 for i in left)
-        ry0, ry1 = min(i.y0 for i in right), max(i.y1 for i in right)
-        overlap = min(ly1, ry1) - max(ly0, ry0)
-        if overlap < 0.3 * min(ly1 - ly0, ry1 - ry0):
-            return None
-        return float(g0), float(g1)
+        for g0, g1 in sorted(gaps, key=lambda gap: gap[1] - gap[0], reverse=True):
+            left = [line for line in narrow if line.x1 <= g0 + 1]
+            right = [line for line in narrow if line.x0 >= g1 - 1]
+            if len(left) < 3 or len(right) < 3:
+                continue
+            ly0, ly1 = min(line.y0 for line in left), max(line.y1 for line in left)
+            ry0, ry1 = min(line.y0 for line in right), max(line.y1 for line in right)
+            overlap = min(ly1, ry1) - max(ly0, ry0)
+            if overlap >= 0.3 * min(ly1 - ly0, ry1 - ry0):
+                return float(g0), float(g1)
+        return None
 
     # ---------------------------------------------------------------- vocab
     def _build_vocab(self, ordered: list[list[list[Item]]]) -> None:
@@ -894,6 +939,20 @@ class _Converter:
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+def _has_hidden_scan_text(page: pymupdf.Page) -> bool:
+    # Scanner-produced text layers can look readable even when whole passages
+    # were missed or recognized in the wrong script.
+    try:
+        objects = {kind for kind, _ in page.get_bboxlog()}
+    except RuntimeError:
+        return False
+    return (
+        {"fill-image", "ignore-text"} <= objects
+        and not objects.intersection(("fill-text", "stroke-text"))
+        and _image_coverage(page) >= 0.8
+    )
+
+
 def _image_coverage(page: pymupdf.Page) -> float:
     area = abs(page.rect)
     if not area:
